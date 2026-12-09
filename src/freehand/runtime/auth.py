@@ -1,12 +1,12 @@
-"""Sign in with ChatGPT: OpenAI's documented self-serve flow for open-source, locally run apps.
+"""Freehand credentials: Sign in with ChatGPT, Codex device sign-in, and external credential profiles.
 
 Docs: developers.openai.com/siwc/token-sharing-open-source (sign-in, token-reference, errors-and-recovery).
 The first sign-in registers this app with `client_id=dynamic_agent_client`; OpenAI returns an issued client ID bound to
 the user and workspace, which every later sign-in and refresh uses. The access token is a Bearer token for the normal
 `api.openai.com/v1/responses` endpoint and draws on the user's ChatGPT plan usage.
 
-Credentials live in $FREEHAND_HOME/auth.json (default ~/.freehand), written atomically with mode 0600. Tokens are never
-logged or printed. Standard library only, Python 3.9+.
+Freehand's credentials live in $FREEHAND_HOME/auth.json (default ~/.freehand), written atomically with mode 0600.
+The Claude SDK manages its own profile. Tokens are never logged or printed. Standard library only, Python 3.9+.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import secrets
 import threading
@@ -47,6 +48,12 @@ SCOPE = f"openid profile email offline_access resource.invoke {PLAN_SCOPE}"
 CALLBACK_PATH = "/auth/callback"
 DEFAULT_PORT = 1455
 USAGE_URL = "https://chatgpt.com/settings/usage"
+# Public OAuth client for the Codex device authorization flow (not the dynamic ChatGPT registration).
+CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+CODEX_AUTH_BASE = "https://auth.openai.com"
+CODEX_DEVICE_TIMEOUT = 900
+CONSOLE_PROFILE = "freehand"
+CONSOLE_LOGIN = "Run `freehand login anthropic-enterprise` to sign in to your Claude Console workspace."
 REFRESH_MARGIN_S = 300           # refresh this close to expiry so no request starts with a token about to lapse
 # Refresh errors after which the token set is unusable: clear it and sign in again with the issued client ID.
 TERMINAL_REFRESH_ERRORS = {"invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
@@ -81,7 +88,7 @@ def jwt_claims(token: str) -> dict[str, Any]:
         raise AuthError(f"malformed ID token ({exc})") from None
 
 
-def error_code(body: str) -> str | None:
+def error_code(body: str | bytes) -> str | None:
     try:
         data = json.loads(body)
     except (ValueError, TypeError):
@@ -89,9 +96,9 @@ def error_code(body: str) -> str | None:
     if not isinstance(data, dict):
         return None
     err = data.get("error")
-    if isinstance(err, dict):
-        return err.get("code") or err.get("type")
-    return err if isinstance(err, str) else data.get("code")
+    code = ((err.get("code") or err.get("type")) if isinstance(err, dict)
+            else err if isinstance(err, str) else data.get("code"))
+    return code if isinstance(code, str) else None
 
 
 def post_form(url: str, fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
@@ -113,7 +120,7 @@ def get_json(url: str, token: str | None = None, timeout: float = 60) -> Any:
 
 # ----------------------------------------------------------------------------------------------------------------- #
 class Store:
-    """auth.json: {"active": <subject>, "accounts": {<subject>: record}}, plus a stable per-install host ID."""
+    """Keep ChatGPT account records, a separate Codex credential, and API keys in auth.json."""
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = Path(root) if root else home()
@@ -162,6 +169,44 @@ class Store:
     def has_login(self) -> bool:
         acct = self.active()
         return bool(acct and acct.get("refresh_token") and acct.get("plan_usage"))
+
+    def has_codex(self) -> bool:
+        return bool((self.load().get("codex") or {}).get("refresh_token"))
+
+    def set_codex(self, record: dict[str, Any] | None) -> None:
+        with self._locked():
+            data = self.load()
+            if record is None:
+                if data.pop("codex", None) is None:
+                    return
+            else:
+                data["codex"] = record
+            self.save(data)
+
+    def codex_token(self, force_refresh: bool = False) -> str:
+        record = self.load().get("codex") or {}
+        seen = record.get("access_token")
+        if not force_refresh and seen and record.get("expires_at", 0) > time.time() + REFRESH_MARGIN_S:
+            return seen
+        with self._locked():
+            data = self.load()
+            record = data.get("codex") or {}
+            if not record.get("refresh_token"):
+                raise NeedLogin("Not signed in to Codex. Run `freehand login codex`.")
+            if (record.get("expires_at", 0) > time.time() + REFRESH_MARGIN_S
+                    and (not force_refresh or record.get("access_token") != seen)):
+                return record["access_token"]
+            try:
+                record = _codex_exchange({"grant_type": "refresh_token", "refresh_token": record["refresh_token"]})
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 or error_code(exc.read(8192)) in TERMINAL_REFRESH_ERRORS:
+                    del data["codex"]
+                    self.save(data)
+                    raise NeedLogin("Codex sign-in expired. Run `freehand login codex` again.") from None
+                raise AuthError(f"Codex token refresh failed (HTTP {exc.code}).") from None
+            data["codex"] = record
+            self.save(data)
+            return record["access_token"]
 
     def api_keys(self) -> dict[str, str]:
         """API keys saved with `freehand login <provider>`, each under the name of the environment variable it
@@ -385,21 +430,27 @@ def login(store: Store, *, new_account: bool = False, port: int = DEFAULT_PORT,
     claims = check_id_token(token["id_token"], issued, nonce)
     if reauth and existing.get("subject") and claims["sub"] != existing["subject"]:
         raise AuthError("signed in as a different account; use `freehand login --new-account` to add it")
-    data = store.load()
-    acct = data["accounts"].get(claims["sub"]) or {}
-    first = not acct.get("client_id")
-    acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
-                client_id=issued, ext_agent_host_id=host_id)
-    _apply_token_response(acct, token)
-    data["accounts"][claims["sub"]] = acct
-    data["active"] = claims["sub"]
-    store.save(data)
+    with store._locked():
+        data = store.load()
+        acct = data["accounts"].get(claims["sub"]) or {}
+        first = not acct.get("client_id")
+        acct.update(subject=claims["sub"], email=claims.get("email"), issuer=claims.get("iss"),
+                    client_id=issued, ext_agent_host_id=host_id)
+        _apply_token_response(acct, token)
+        data["accounts"][claims["sub"]] = acct
+        data["active"] = claims["sub"]
+        store.save(data)
     return acct, first
 
 
 def logout(store: Store) -> bool:
     """Revoke the refresh token, then clear the tokens. Keeps the issued client ID and the host ID.
     Returns whether revocation was confirmed."""
+    with store._locked():
+        return _logout_plan_locked(store)
+
+
+def _logout_plan_locked(store: Store) -> bool:
     data = store.load()
     acct = data["accounts"].get(data["active"]) if data["active"] else None
     if not acct or not acct.get("refresh_token"):
@@ -431,6 +482,103 @@ def list_models(token: str, api_base: str = RESOURCE, timeout: float = 5) -> lis
         return [{"slug": m.get("slug"), "name": m.get("display_name") or m.get("slug")}
                 for m in data["models"] if m.get("visibility", "list") == "list" and m.get("slug")]
     return [{"slug": m.get("id"), "name": m.get("id")} for m in data.get("data") or [] if m.get("id")]
+
+
+# ---- Codex and Claude Console ------------------------------------------------------------------------------------ #
+def codex_account_id(token: str) -> str:
+    try:
+        account = jwt_claims(token)["https://api.openai.com/auth"]["chatgpt_account_id"]
+        if isinstance(account, str) and account and account.isascii() and account.isprintable():
+            return account
+    except (AuthError, KeyError, TypeError):
+        pass
+    raise AuthError("Codex access token has no valid account ID.")
+
+
+def _codex_exchange(fields: dict[str, str], timeout: float = 60) -> dict[str, Any]:
+    try:
+        reply = post_form(f"{CODEX_AUTH_BASE}/oauth/token", {"client_id": CODEX_CLIENT_ID, **fields}, timeout=timeout)
+        access, refresh, expires = reply["access_token"], reply["refresh_token"], float(reply["expires_in"])
+        if not isinstance(access, str) or not isinstance(refresh, str) or not refresh or not 0 < expires < math.inf:
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise AuthError("Codex returned an invalid token response.") from None
+    except urllib.error.HTTPError:
+        raise
+    except (urllib.error.URLError, OSError):
+        raise AuthError("Could not reach the Codex sign-in service.") from None
+    codex_account_id(access)
+    return {"access_token": access, "refresh_token": refresh, "expires_at": time.time() + expires}
+
+
+def _device_post(endpoint: str, fields: dict[str, str], timeout: float) -> dict[str, Any]:
+    req = urllib.request.Request(f"{CODEX_AUTH_BASE}/api/accounts/deviceauth/{endpoint}",
+                                 data=json.dumps(fields).encode(), headers={"Content-Type": "application/json",
+                                                                          "User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        data = json.load(response)
+    if not isinstance(data, dict):
+        raise ValueError
+    return data
+
+
+def _codex_device_code(value: Any) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= 256 and value.isascii() and value.isprintable()
+
+
+def login_codex(store: Store, notify: Callable[[str, str], Any], timeout: float = CODEX_DEVICE_TIMEOUT) -> None:
+    """Device login needs only a one-time code, not an inbound connection to this machine."""
+    deadline = time.monotonic() + timeout
+
+    def remaining() -> float:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise AuthError("Timed out waiting for Codex device authorization. Start sign-in again.")
+        return min(60, left)
+
+    try:
+        device = _device_post("usercode", {"client_id": CODEX_CLIENT_ID}, remaining())
+        code, device_id = device["user_code"], device["device_auth_id"]
+        interval = float(device["interval"])
+        if not math.isfinite(interval) or interval < 0 or not all(map(_codex_device_code, (code, device_id))):
+            raise ValueError
+        interval = max(1, interval)
+        notify(f"{CODEX_AUTH_BASE}/codex/device", code)
+        while True:
+            time.sleep(min(interval, max(0, deadline - time.monotonic())))
+            try:
+                grant = _device_post("token", {"device_auth_id": device_id, "user_code": code}, remaining())
+            except urllib.error.HTTPError as exc:
+                error = error_code(exc.read(8192))
+                if error == "slow_down" or exc.code == 429:
+                    interval += 5
+                elif exc.code not in (403, 404) and error != "deviceauth_authorization_pending":
+                    raise
+                continue
+            break
+        fields = {"grant_type": "authorization_code", "code": grant["authorization_code"],
+                  "code_verifier": grant["code_verifier"], "redirect_uri": f"{CODEX_AUTH_BASE}/deviceauth/callback"}
+        if not all(isinstance(fields[key], str) and fields[key] for key in ("code", "code_verifier")):
+            raise ValueError
+        store.set_codex(_codex_exchange(fields, remaining()))
+    except urllib.error.HTTPError as exc:
+        raise AuthError(f"Codex device sign-in failed (HTTP {exc.code}). Check that device code login "
+                        "is enabled in ChatGPT and allowed by your workspace.") from None
+    except (KeyError, TypeError, ValueError, OverflowError):
+        raise AuthError("Codex returned an invalid device authorization response.") from None
+    except (urllib.error.URLError, TimeoutError, ConnectionError):
+        raise AuthError("Could not reach the Codex sign-in service.") from None
+
+
+def console_problem() -> str | None:
+    """A cheap preflight; the SDK owns validation and refresh of the Claude Platform profile."""
+    root = Path(os.environ.get("ANTHROPIC_CONFIG_DIR") or (
+        Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "Anthropic" if os.name == "nt"
+        else Path.home() / ".config" / "anthropic")).expanduser()
+    if (root / "configs" / f"{CONSOLE_PROFILE}.json").is_file() and (
+            root / "credentials" / f"{CONSOLE_PROFILE}.json").is_file():
+        return None
+    return CONSOLE_LOGIN
 
 
 # ---- Google Cloud (Vertex AI) -------------------------------------------------------------------------------------- #

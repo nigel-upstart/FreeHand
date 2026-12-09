@@ -185,7 +185,7 @@ def cost_text(agent: Agent, long: bool = True) -> str:
     m = agent.meta
     if not m.get("cost_known", True) or not m["input_tokens"]:
         return ""
-    if m.get("auth") == "chatgpt":
+    if m.get("auth") in ("chatgpt", "codex"):
         return f"≈${m['cost_usd']:.2f}" + (" at API prices" if long else "")
     return f"${m['cost_usd']:.2f}"
 
@@ -223,7 +223,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "OpenAI Codex", "GitHub Copilot")  # dollar totals are at API prices
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -237,6 +237,11 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = ""
     if provider == providers.COPILOT:
         return "GitHub Copilot"
+    mode = kind or cfg.get("auth")
+    if mode == "codex" and base == providers.CODEX_BASE:
+        return "OpenAI Codex"
+    if mode == "anthropic-console" and base == providers.CONSOLE_BASE:
+        return "Claude Console"
     if base and own and base != own:
         # a server of the person's own is one service whichever API it is spoken to in: a gateway that serves GPT
         # and Claude is not three
@@ -261,6 +266,10 @@ def plan_text(agent: Agent) -> str:
     base = str(agent.cfg.get("api_base") or "").rstrip("/")
     own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
+    mode = agent.cfg.get("auth")
+    if mode in providers.ACCOUNT_ROUTES:
+        return session.account_problem(agent.cfg) or ("Using OpenAI Codex workspace" if mode == "codex"
+                                                      else "Using Claude Console workspace")
     if provider == "anthropic":
         key = key_text(env)
         return f"Anthropic API{via} · {key}" if key else "Anthropic API · no key: freehand login anthropic"
@@ -2286,7 +2295,12 @@ class Interactive:
         acct = store.active()
         found = []
         chatgpt = self.agent.meta.get("auth") == "chatgpt" or plan_signs(self.agent.cfg)
+        mode = self.agent.cfg.get("auth")
         env = str(self.agent.cfg.get("api_key_env") or "")
+        if store.has_codex():
+            found.append("OpenAI Codex sign-in" + (" (in use)" if mode == "codex" else ""))
+        if auth.console_problem() is None:
+            found.append("Claude Console workspace" + (" (in use)" if mode == "anthropic-console" else ""))
         if acct and acct.get("refresh_token"):
             found.append(f"ChatGPT sign-in ({acct.get('email') or acct.get('subject')})"
                          + ("" if acct.get("plan_usage") else ", plan usage not enabled") + (" (in use)" * chatgpt))
@@ -2295,7 +2309,7 @@ class Interactive:
             found.append("GitHub Copilot (official runtime)")
         saved = store.api_keys()
         for name in sorted({v[2] for v in cli.KEY_SERVICES.values()} | set(saved)):
-            used = " (in use)" if name == env and not chatgpt else ""
+            used = " (in use)" if name == env and not chatgpt and mode not in providers.ACCOUNT_ROUTES else ""
             if os.environ.get(name):
                 found.append(f"{name} in the environment{used}")
             elif name in saved:
@@ -2540,7 +2554,9 @@ class Interactive:
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
                 ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
-                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+                ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+                ("Continue with OpenAI Codex", "device code; no local browser or callback required"),
+                ("Continue with Claude Console", "organization workspace sign-in via the Claude Platform CLI")]
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
@@ -2574,6 +2590,10 @@ class Interactive:
                 cli.login_copilot(argparse.Namespace(no_browser=False, default=True, allow_plaintext=True))
             else:
                 self.say("Copilot sign-in cancelled; nothing was saved.", "dim")
+        elif pick in (5, 6):
+            import argparse
+            service = "codex" if pick == 5 else "anthropic-enterprise"
+            cli.login_account(argparse.Namespace(service=service, default=True, no_browser=False))
         elif pick == 0:
             self.login_chatgpt()
         elif pick in (1, 2):
@@ -2716,12 +2736,15 @@ class Interactive:
         found: list[tuple[str, str, str]] = []            # (what to remove, label, detail)
         if acct and acct.get("refresh_token"):
             found.append(("chatgpt", "ChatGPT sign-in", str(acct.get("email") or "")))
+        if store.has_codex():
+            found.append(("codex", "OpenAI Codex sign-in", "device authorization"))
         for name in sorted(store.api_keys()):
             service = next((v[0] for v in cli.KEY_SERVICES.values() if v[2] == name), None)
             found.append((name, f"{service} API key" if service else f"API key {name}", f"saved as {name}"))
         if not found:
-            self.say("Nothing to remove: no ChatGPT sign-in and no saved API key."
-                     + (" A key in the environment is not Freehand's to remove." if self.credentials() else ""), "dim")
+            extra = (" Use `freehand logout anthropic-enterprise` for Claude Console." if auth.console_problem() is None
+                     else " A key in the environment is not Freehand's to remove." if self.credentials() else "")
+            self.say("Nothing to remove: no ChatGPT or Codex sign-in and no saved API key." + extra, "dim")
             return
         chosen = found
         if len(found) > 1:
@@ -2738,6 +2761,9 @@ class Interactive:
                 self.say("Signed out of ChatGPT." if done and revoked else
                          "Signed out of ChatGPT here; revocation was not confirmed." if done else
                          "Still revoking the ChatGPT sign-in in the background.")
+            elif what == "codex":
+                store.set_codex(None)
+                self.say("Signed out of Codex in Freehand.")
             else:
                 store.set_api_key(what, None)
                 self.say(f"Removed the saved {label}." + (f" {what} is still set in the environment and stays in use."
@@ -3089,6 +3115,14 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
         result = copilot.invoke("models")
         copilot.remember(result["status"])
         return [m["slug"] for m in result["models"]]
+    mode = cfg.get("auth")
+    if mode in providers.ACCOUNT_ROUTES:
+        problem = session.account_problem(cfg)
+        if problem:
+            raise connections.DiscoveryGuidance(problem)
+        if mode == "codex":
+            return list(session.CODEX_MODELS)
+        return [m["slug"] for m in session.refresh_models(None, cfg["api_base"], provider, timeout=5, console=True)]
     gw = cfg.get("gateway")
     if gw:                                           # every model the gateway serves, whichever API it takes
         return [m["slug"] for m in auth.list_models(providers.api_key(str(gw.get("api_key_env") or "")),

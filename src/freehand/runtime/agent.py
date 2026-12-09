@@ -1090,10 +1090,20 @@ class Agent:
 
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
-        """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        """The secret for the next call and which credential it is (some providers resolve their own)."""
+        problem = _providers.account_route_problem(self.cfg)
+        if problem:
+            raise _auth.NeedLogin(problem)
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
+        if mode == "codex":
+            return _auth.Store().codex_token(force_refresh), mode
+        if mode == "anthropic-console":
+            problem = _auth.console_problem()
+            if problem:
+                raise _auth.NeedLogin(problem)
+            return None, mode
         if mode == "google":
             return _auth.google_token(force_refresh), "google"
         if plan_signs(self.cfg):
@@ -1221,6 +1231,10 @@ class Agent:
             return f"No answer from {host}{retried}: {detail}"
         if status == 401 and self.provider.name == _providers.COPILOT:
             return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
+        if status == 401 and self.meta.get("auth") == "codex":
+            return "Codex did not accept the sign-in. Run `freehand login codex` to sign in again."
+        if status == 401 and self.meta.get("auth") == "anthropic-console":
+            return f"Claude Console did not accept the workspace credential. {_auth.CONSOLE_LOGIN}"
         if status == 401:
             fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
                    f"Check the key in ${env}, or save a new one with {self.login_hint}.")
@@ -1276,7 +1290,7 @@ class Agent:
             except _providers.HTTPStatusError as exc:
                 self._check_cancel()
                 last = ModelError(exc.status, exc.body)
-                if exc.status == 401 and kind in ("chatgpt", "google") and not refreshed:
+                if exc.status == 401 and kind in ("chatgpt", "codex", "google") and not refreshed:
                     refreshed = force_refresh = True
                     continue
                 if last.code in NON_RETRYABLE_CODES:

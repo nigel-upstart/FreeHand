@@ -1305,10 +1305,11 @@
         ...["ollama", "lmstudio", "custom"].map((id) => data.presets.find((p) => p.id === id)).filter(Boolean)];
       // the service a connection is to; none for a gateway, which routes each model where its name says, whatever
       // the endpoint left beside it
+      const accountMode = (p) => ["chatgpt", "codex", "anthropic-console"].includes(p.config.auth)
+        ? p.config.auth : "";
       const serviceOf = (p) => p.config.gateway ? null : data.presets.find((x) => x.name === p.name)
         || data.presets.find((x) => x.id !== "custom" && (x.config.api_base || "") === (p.config.api_base || "")
-          && x.config.provider === p.config.provider
-          && (x.config.auth === "chatgpt") === (p.config.auth === "chatgpt"));
+          && x.config.provider === p.config.provider && accountMode(x) === accountMode(p));
       const mark = (p) => {
         const initial = ((p.name || "?").trim() || "?").slice(0, 1).toUpperCase(), service = serviceOf(p);
         if (p.config.gateway) return brandTile([], initial);
@@ -1318,8 +1319,12 @@
       // the exact ID stays in the tooltip and in what is saved
       const modelOf = (p) => p.config.model || p.default_model || "";
       const nameOf = (id) => id ? [modelLabel(id), modelSource(id)].filter(Boolean).join(" · ") : "";
-      const signs = (p) => p.config.provider === "copilot" || p.config.auth === "chatgpt"
+      const signs = (p) => p.config.provider === "copilot" || Boolean(accountMode(p))
         || (serviceOf(p)?.id === "chatgpt");
+      const consoleHelp = tr("On the machine running Freehand, install the Claude Platform CLI (ant) and run "
+        + "`ant auth login --profile freehand`. Choose your organization's workspace in Claude Console.",
+      "请在运行 Freehand 的电脑上安装 Claude Platform CLI（ant），运行 `ant auth login --profile freehand`，"
+        + "然后在 Claude Console 中选择组织的工作区。");
       const state = (p) => p.credential?.ready ? ["ok", tr("Ready", "可以使用")]
         : signs(p) || p.config.auth === "google" ? ["warn", tr("Needs you to sign in", "需要登录")]
           : ["warn", tr("Needs an API key", "需要 API 密钥")];
@@ -1427,6 +1432,15 @@
             button(tr("Sign in with GitHub", "使用 GitHub 登录"), () => signIn(() => request("connections")
               .then((d) => { data = d; if (active(body)) draw(); }), "copilot"), "ink"));
           }
+          if (p.config.auth === "codex") {
+            return sub("OpenAI Codex", p.credential?.ready ? tr("Signed in with Codex.", "已登录 Codex。")
+              : tr("Sign in using a device code.", "使用设备码登录。"),
+            ...(p.credential?.ready ? [] : [button(tr("Sign in to Codex", "登录 Codex"),
+              () => signIn(async () => { data = await request("connections"); if (active(body)) draw(); },
+                "codex"), "ink")]));
+          }
+          if (p.config.auth === "anthropic-console") return sub("Claude Console", p.credential?.ready
+            ? tr("Workspace sign-in found on this computer.", "已在本机找到工作区登录。") : consoleHelp);
           if (signs(p)) {
             if (p.credential?.ready) return sub(tr("ChatGPT", "ChatGPT"), tr("Signed in with your ChatGPT plan.",
               "已用你的 ChatGPT 订阅登录。"));
@@ -1708,6 +1722,8 @@
             tile.dataset.service = preset.id;
             const hint = preset.id === "copilot" ? tr("Your Copilot subscription, official SDK", "Copilot 订阅，官方 SDK")
               : preset.id === "chatgpt" ? tr("Your ChatGPT plan, no key", "用 ChatGPT 订阅，无需密钥")
+              : preset.id === "codex" ? tr("Device code sign-in", "使用设备码登录")
+              : preset.id === "anthropic-enterprise" ? tr("Claude Console workspace sign-in", "Claude Console 工作区登录")
               : ["ollama", "lmstudio"].includes(preset.id) ? tr("Runs on this computer", "在本机运行")
                 : preset.id === "custom" ? tr("Any compatible endpoint", "任意兼容接口")
                   : preset.config.auth === "google" ? tr("Google Cloud sign-in, no key", "Google Cloud 登录，无需密钥")
@@ -1842,6 +1858,18 @@
             "通过 GitHub 设备码授权。需要安装 freehand-ai[copilot]。"),
           button(ready ? tr("Add", "添加") : tr("Sign in with GitHub", "使用 GitHub 登录"),
             () => ready ? create() : signIn(create, "copilot"), "ink")));
+        } else if (preset.id === "codex") {
+          nodes.push(actions(tr("Sign in with a code; no API key needed.", "使用设备码登录，无需 API 密钥。"),
+            button(preset.signin ? tr("Sign in to Codex", "登录 Codex") : tr("Add connection", "添加连接"),
+              () => preset.signin ? signIn(create, "codex") : create(), "ink")));
+        } else if (preset.id === "anthropic-enterprise") {
+          nodes.push(actions(preset.signin ? consoleHelp
+            : tr("Workspace sign-in found on this computer.", "已在本机找到工作区登录。"),
+          button(tr("Add connection", "添加连接"), async () => {
+            const fresh = await request("connections");
+            if (fresh.presets.find((p) => p.id === preset.id)?.signin) throw new Error(consoleHelp);
+            await create();
+          }, "ink")));
         } else if (preset.id === "chatgpt") {
           const ready = data.items.some((p) => serviceOf(p)?.id === "chatgpt" && p.credential?.ready);
           nodes.push(actions(tr("Opens ChatGPT in your browser to sign in.", "将在浏览器中打开 ChatGPT 登录。"),
@@ -1873,21 +1901,22 @@
         notice.setAttribute("role", "status");
         body.prepend(notice);
         try {
-          for (let i = 0; i < 400 && active(body); i++) {
+          for (let i = 0; i < (service === "codex" ? 620 : 400) && active(body); i++) {
             if (signin?.error) throw new Error(signin.error);
             if (signin?.url && !opened) {
               opened = true;
               window.open(signin.url, "_blank", "noopener");
               const link = el("a", "", tr("Open sign-in page", "打开登录页面"));
               link.href = signin.url; link.target = "_blank"; link.rel = "noopener noreferrer";
+              const site = service === "codex" ? "ChatGPT" : "GitHub";
               notice.replaceChildren(text(signin.code
-                ? tr(`Enter code ${signin.code} on GitHub.`, `在 GitHub 上输入设备码 ${signin.code}。`)
+                ? tr(`Enter code ${signin.code} on ${site}.`, `在 ${site} 上输入设备码 ${signin.code}。`)
                 : tr("Finish signing in in your browser.", "请在浏览器中完成登录。")), link);
             }
             if (signin?.done) { await then(); return; }
             await new Promise((r) => setTimeout(r, 1500));
             const next = await api(withCwd("/api/settings")).catch(() => null);
-            if (next?.signin) signin = next.signin;
+            if (next?.signin?.service === service) signin = next.signin;
           }
           if (active(body)) throw new Error(tr("Sign-in timed out. Try again.", "登录超时，请重试。"));
         } finally { notice.remove(); }
@@ -1953,7 +1982,8 @@
       };
       // what a row says under its name: the model, then whether it can be used yet
       const status = (p) => {
-        const source = p.credential?.source, signs = p.config.auth === "chatgpt" || p.config.provider === "copilot";
+        const source = p.credential?.source, signs = p.config.provider === "copilot"
+          || ["chatgpt", "codex", "anthropic-console", "google"].includes(p.config.auth);
         const said = { environment: tr("Key from environment", "密钥来自环境变量"), saved: tr("Key saved", "密钥已保存"),
           "sign-in": tr("Signed in", "已登录"), none: tr("No key needed", "无需密钥") }[source];
         return [p.config.model || p.default_model || tr("Service default", "服务默认"),
@@ -2085,6 +2115,7 @@
       provider.setAttribute("aria-label", "Protocol");
       const authentication = select([["auto", tr("Automatic", "自动")], ["api_key", tr("API key", "API 密钥")],
         ["chatgpt", tr("ChatGPT sign-in", "ChatGPT 登录")], ["google", tr("Google Cloud sign-in", "Google Cloud 登录")],
+        ["codex", tr("Codex device sign-in", "Codex 设备码登录")], ["anthropic-console", "Claude Console"],
         ["none", tr("No authentication", "无需认证")]],
       values.auth || "auto");
       authentication.setAttribute("aria-label", "Authentication");
@@ -2470,7 +2501,7 @@
       // A key means nothing to a ChatGPT sign-in or to a local server without authentication.
       const showKey = () => {
         keyCard.hidden = provider.value === "copilot" || (Boolean(profile)
-          && ["chatgpt", "none"].includes(authentication.value));
+          && ["chatgpt", "codex", "anthropic-console", "none"].includes(authentication.value));
       };
       authentication.addEventListener("change", showKey);
       showKey();

@@ -27,6 +27,8 @@ from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
+# Codex has its own catalog; the public OpenAI Models API doesn't accept its credentials.
+CODEX_MODELS = ("gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-luna")
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
                   providers.COPILOT: "auto"}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
@@ -57,6 +59,10 @@ PROJECT_FILES = ("AGENTS.md", "CLAUDE.md")     # per directory, the first that e
 SERVICES: dict[str, dict[str, Any]] = {
     "openai": {"label": "OpenAI", "provider": providers.RESPONSES, "api_key_env": "OPENAI_API_KEY"},
     "anthropic": {"label": "Anthropic", "provider": providers.ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"},
+    "codex": {"label": "OpenAI Codex", "provider": providers.RESPONSES, "auth": "codex",
+              "api_base": providers.CODEX_BASE, "model": CODEX_MODELS[0]},
+    "anthropic-enterprise": {"label": "Claude Console (organization)", "provider": providers.ANTHROPIC,
+                             "auth": "anthropic-console", "api_base": providers.CONSOLE_BASE},
     "openrouter": {"label": "OpenRouter", "provider": providers.CHAT, "api_key_env": "OPENROUTER_API_KEY",
                    "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"},
     "gemini": {"label": "Google Gemini", "provider": providers.CHAT, "api_key_env": "GEMINI_API_KEY",
@@ -383,11 +389,24 @@ def set_default_provider(name: str, extra: dict[str, Any] | None = None) -> list
         return dropped
 
 
+def account_problem(cfg: dict[str, Any]) -> str | None:
+    problem = providers.account_route_problem(cfg)
+    if problem:
+        return problem
+    if cfg.get("auth") == "codex" and not auth.Store().has_codex():
+        return "Not signed in to Codex. Run `freehand login codex`."
+    if cfg.get("auth") == "anthropic-console":
+        return auth.console_problem()
+    return None
+
+
 def credentials_problem(cfg: dict[str, Any]) -> str | None:
     """Why a session with this config has nothing to sign its requests with, in words for the person. None when it
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
+    if cfg.get("auth") in providers.ACCOUNT_ROUTES:
+        return account_problem(cfg)
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         if not copilot.available():
@@ -424,11 +443,13 @@ def models_cache() -> dict[str, Any]:
         return {}
 
 
-def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,
-                   timeout: float = 60) -> list[dict[str, Any]]:
+def refresh_models(token: str | None, api_base: str, provider: str = providers.RESPONSES,
+                   timeout: float = 60, *, console: bool = False) -> list[dict[str, Any]]:
     """Fetch the model list with its metadata (context windows) and cache it in $FREEHAND_HOME/models.json."""
     if provider == providers.ANTHROPIC:
-        with providers.anthropic_client(token, api_base, max_retries=0, timeout=timeout) as client:
+        client = (providers.anthropic_client(None, api_base, timeout=timeout, console=True) if console else
+                  providers.anthropic_client(token, api_base, max_retries=0, timeout=timeout))
+        with client:
             # One page is enough for discovery; iterating the SDK pager can issue unbounded requests.
             models = [{"slug": m.id, "display_name": m.display_name, "context_window": m.max_input_tokens,
                        "visibility": "list"} for m in client.models.list(limit=1000).data]

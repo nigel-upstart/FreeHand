@@ -189,11 +189,27 @@ run the benchmarks with Freehand.
 | Provider | How to sign in |
 |---|---|
 | OpenAI (default) | `freehand login`, with a ChatGPT Plus or Pro plan, or `freehand login openai` with an API key |
+| OpenAI Codex (device code) | `freehand login codex --default`, or add **OpenAI Codex** in Settings → Models |
 | Anthropic | `freehand login anthropic`, then `freehand --provider anthropic` |
+| Anthropic organization workspace | `freehand login anthropic-enterprise --default` (requires `ant`) |
 | GitHub Copilot (experimental) | [Install the optional SDK](docs/copilot.md), then `freehand login copilot` |
 | Amazon Bedrock | `freehand login bedrock` (Claude) or `freehand login bedrock-openai`, with a Bedrock API key and a region |
 | Azure OpenAI, Claude in Microsoft Foundry | `freehand login azure` or `freehand login azure-claude`, with an API key, the resource and the deployment |
 | Google Vertex AI | `pip install 'freehand-ai[vertex]'` and `gcloud auth application-default login`, then `freehand login vertex` (Gemini) or `freehand login vertex-claude`, with the project |
+
+**Codex device sign-in** is separate from `freehand login` and uses your Codex-enabled ChatGPT workspace. Enable
+**device code login** in ChatGPT security settings (managed workspaces may require admin approval). Run
+`freehand login codex --no-browser --default` on a headless machine and open the printed link on another device.
+`freehand logout codex` removes the local Codex credential without affecting the other sign-ins.
+
+**Claude Console workspace sign-in** uses [Anthropic's `ant` CLI][ant-cli]. Choose your organization's workspace in
+Claude Console; Freehand uses the SDK to read and refresh the `freehand` profile, without copying the credentials.
+For a headless terminal pass `--no-browser`. In the browser app, run `ant auth login --profile freehand` on the
+machine running Freehand first, then add **Claude Console (organization)** in Settings → Models.
+`freehand logout anthropic-enterprise` delegates to `ant`. This uses Claude Platform API billing and permissions,
+not Claude.ai Enterprise subscription seats or Claude Code credentials.
+
+[ant-cli]: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
 | Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
 | A gateway such as LiteLLM, for GPT, Claude and Gemini behind one key | [docs/gateway.md](docs/gateway.md) |
 

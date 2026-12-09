@@ -24,7 +24,10 @@ def label(config: dict) -> str:
         return "GitHub Copilot"
     if config.get("gateway"):
         return "Gateway"
-    name, base, env = identity(config)[:3]
+    name, base, env, mode, _ = identity(config)
+    for spec in session.SERVICES.values():
+        if mode in providers.ACCOUNT_ROUTES and spec.get("auth") == mode:
+            return spec["label"]
     found = session.service_of(name, base)
     if found and env == identity(session.SERVICES[found])[2]:
         return session.SERVICES[found]["label"]
@@ -96,6 +99,9 @@ def credential(config: dict) -> dict:
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",
                 "ready": copilot.ready(), "saved": False}
     mode = config.get("auth") or "auto"
+    if mode in providers.ACCOUNT_ROUTES:
+        ready = session.account_problem(config) is None
+        return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
     if mode == "google":                                    # Vertex AI: the Google Cloud sign-in, never a saved key
         ready = auth.google_problem() is None
         return {"source": "sign-in" if ready else "", "variable": "", "ready": ready, "saved": False}
@@ -126,10 +132,12 @@ def service_preset(name: str, spec: dict) -> dict:
         pass
     places = {place: {"value": value, "pattern": session.PLACES[place][0].pattern, "what": session.PLACES[place][1]}
               for place, value in session.service_places(name).items()}
-    return {"id": name, "name": spec["label"], "config": {**config, "auth": spec.get("auth", "api_key")},
+    mode = spec.get("auth", "api_key")
+    return {"id": name, "name": spec["label"], "config": {**config, "auth": mode},
             **({"places": places, "address": spec["api_base"]} if places else {}),
             **({"deployment": True} if spec.get("deployment") else {}),
-            **({"signin": auth.google_problem() or ""} if spec.get("auth") == "google" else {})}
+            **({"signin": auth.google_problem() or ""} if mode == "google" else {}),
+            **({"signin": session.account_problem(config) or ""} if mode in providers.ACCOUNT_ROUTES else {})}
 
 
 def overview() -> dict:
@@ -177,6 +185,8 @@ def validate(config: Any) -> dict:
         require(config["provider"] == providers.RESPONSES and not config.get("gateway")
                 and (config.get("api_base") or "https://api.openai.com/v1").rstrip("/")
                 == "https://api.openai.com/v1", "ChatGPT sign-in requires the official OpenAI Responses endpoint.")
+    problem = providers.account_route_problem(config)
+    require(problem is None, problem or "")
     if config.get("api_base"):
         require("{" not in str(config["api_base"]), "Fill in the region, resource or project in the service's address.")
         config["api_base"] = endpoint(config["api_base"])
@@ -241,6 +251,8 @@ def mutate(request: dict) -> dict:
         require(key is None or isinstance(key, str) and 0 < len(key.strip()) <= 20000, "Invalid API key.")
         require(not (key or request.get("remove_key")) or config["provider"] != providers.COPILOT,
                 "Use GitHub Copilot sign-in instead of saving an API key.")
+        require(not (key or request.get("remove_key")) or config.get("auth") not in providers.ACCOUNT_ROUTES,
+                "This sign-in does not use a saved API key.")
         require(not (key and request.get("remove_key")), "Choose either replacing or removing the key.")
     models = clean_models(request.get("models")) if operation == "models" else None
     if operation == "models":
@@ -260,7 +272,8 @@ def mutate(request: dict) -> dict:
             # Custom connections get isolated credentials unless the person explicitly shares a variable (and those
             # signed by a sign-in, Copilot's or Google's, take none).
             if (not config.get("api_key_env") and not config.get("gateway") and cid != "current"
-                    and config["provider"] != providers.COPILOT and config.get("auth") != "google"):
+                    and config["provider"] != providers.COPILOT
+                    and config.get("auth") not in ("google", *providers.ACCOUNT_ROUTES)):
                 config["api_key_env"] = f"FREEHAND_CONNECTION_{cid.upper()}_API_KEY"
             previous = profiles.get(cid)
             check_required = (previous is None or identity(previous["config"]) != identity(config)

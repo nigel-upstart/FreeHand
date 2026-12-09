@@ -562,7 +562,7 @@ def test_logout_removes_the_one_credential_or_asks_which(tmp_path, monkeypatch):
     said(drv, "This session has nothing to sign requests with now: /login.")
     assert store.api_keys() == {}
     drv.send("/logout\r")
-    said(drv, "Nothing to remove: no ChatGPT sign-in and no saved API key.")
+    said(drv, "Nothing to remove: no ChatGPT or Codex sign-in and no saved API key.")
     drv.back()
     drv.quit()
     assert "sk-openai" not in drv.out and "sk-ant" not in drv.out

@@ -499,6 +499,12 @@ class Hub:
             rows.append({"id": name, "label": label, "name": session.SERVICES[name]["label"], "present": bool(source),
                          "source": source, "detail": env, "provider": prov,
                          "primary": name in ("openai", "anthropic")})
+        for name, spec in session.SERVICES.items():
+            if spec.get("auth") in providers.ACCOUNT_ROUTES:
+                ready = session.account_problem(spec) is None
+                rows.append({"id": name, "label": spec["label"], "name": spec["label"], "present": ready,
+                             "source": "sign-in" if ready else "", "detail": "", "provider": spec["provider"],
+                             "primary": True})
         google = auth.google_problem() is None                  # Vertex AI: the Google Cloud sign-in, no key
         for name, spec in session.SERVICES.items():
             if spec.get("auth") == "google":
@@ -520,6 +526,8 @@ class Hub:
         base = str(s.get("api_base") or own).rstrip("/")
         if name == providers.COPILOT:
             return "copilot"
+        if s.get("auth") in providers.ACCOUNT_ROUTES:
+            return next((k for k, spec in session.SERVICES.items() if spec.get("auth") == s["auth"]), None)
         if name == providers.RESPONSES and base == own:
             return "chatgpt" if plan_signs(s) else "openai"
         return session.service_of(name, base)
@@ -552,7 +560,8 @@ class Hub:
         _, provider, env = KEYS[service]
         store = auth.Store()
         from freehand.runtime import copilot
-        others = store.has_login() or copilot.ready() or any(providers.api_key(v[2]) for v in KEYS.values())
+        others = (store.has_login() or store.has_codex() or auth.console_problem() is None or copilot.ready()
+                  or any(providers.api_key(v[2]) for v in KEYS.values()))
         preset = self.preset(service) if make_default or not others else None
         store.set_api_key(env, key.strip())
         if preset is not None:
@@ -565,6 +574,13 @@ class Hub:
             return
         if service == "chatgpt":
             session.set_default_provider(providers.RESPONSES, self.preset(service))
+            return
+        spec = session.SERVICES.get(service) or {}
+        if spec.get("auth") in providers.ACCOUNT_ROUTES:
+            problem = session.account_problem(spec)
+            if problem:
+                raise ApiError(400, problem)
+            session.set_default_provider(spec["provider"], self.preset(service))
             return
         if service not in KEYS:
             raise ApiError(400, f"Unknown service {service!r}.")
@@ -595,6 +611,11 @@ class Hub:
                 raise ApiError(400, str(exc)) from None
         elif service == "chatgpt":
             auth.logout(store)
+        elif service == "codex":
+            with self._signin_lock:
+                if self.signin.get("service") == "codex" and not (self.signin.get("done") or self.signin.get("error")):
+                    raise ApiError(409, "A Codex sign-in is still running.")
+                store.set_codex(None)
         else:
             raise ApiError(400, "There is no such credential.")
 
@@ -627,36 +648,50 @@ class Hub:
                 state["error"] = "Could not sign in with GitHub Copilot. Check the SDK installation and network."
             finally:
                 ready.set()
-        with self._signin_lock:
-            if self.signin.get("service") == "copilot" and not (self.signin.get("done") or self.signin.get("error")):
-                return dict(self.signin)
-            self.signin = state
+        pending = self.begin_sign_in(state)
+        if pending is not None:
+            return pending
         threading.Thread(target=run, name="freehand-copilot-signin", daemon=True).start()
         ready.wait(1)
         return dict(state)
 
-    def sign_in(self) -> dict[str, Any]:
-        """Start the ChatGPT sign-in: the browser part happens at the address returned, and settings() says when
-        it is done."""
-        state: dict[str, Any] = {"url": None, "error": None, "done": False}
+    def begin_sign_in(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        with self._signin_lock:
+            if self.signin and not (self.signin.get("done") or self.signin.get("error")):
+                if self.signin.get("service") == state["service"]:
+                    return dict(self.signin)
+                raise ApiError(409, "Finish the other sign-in first.")
+            self.signin = state
+        return None
+
+    def sign_in(self, service: str = "chatgpt") -> dict[str, Any]:
+        """Start sign-in in the background; settings() reports its browser step and outcome."""
+        state: dict[str, Any] = {"url": None, "code": None, "error": None, "done": False, "service": service}
         ready = threading.Event()
 
-        def opened(url: str) -> None:
-            state["url"] = url
+        def opened(url: str, code: str | None = None) -> None:
+            state.update(url=url, code=code)
             ready.set()
 
         def run() -> None:
             try:
-                auth.login(auth.Store(), open_browser=opened, notify=lambda text: None)
-                state["done"] = True
-            except Exception as exc:  # noqa: BLE001  (AuthError, a port in use, no network: all are told to the person)
-                state["error"] = str(exc) or exc.__class__.__name__
-            ready.set()
+                if service == "codex":
+                    auth.login_codex(auth.Store(), opened)
+                else:
+                    auth.login(auth.Store(), open_browser=opened, notify=lambda text: None)
+                state.update(done=True, code=None, url=None)
+            except Exception as exc:
+                detail = str(exc) if service != "codex" or isinstance(exc, auth.AuthError) else "Codex sign-in failed."
+                state.update(error=detail or exc.__class__.__name__, code=None, url=None)
+            finally:
+                ready.set()
 
-        self.signin = state
+        pending = self.begin_sign_in(state)
+        if pending is not None:
+            return pending
         threading.Thread(target=run, name="freehand-signin", daemon=True).start()
-        ready.wait(20)
-        return {k: state.get(k) for k in ("url", "error", "done", "code", "service")}
+        ready.wait(1 if service == "codex" else 20)
+        return dict(state)
 
     def remove(self, sid: str) -> None:
         """Take a session out of the list. Its directory is moved to trash/ under Freehand's home, not deleted."""
@@ -1153,6 +1188,8 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["api", "login"]:
             if data.get("service") == "chatgpt":
                 return {"signin": hub.sign_in()}
+            if data.get("service") == "codex":
+                return {"signin": hub.sign_in("codex")}
             if data.get("service") == "copilot":
                 return {"signin": hub.sign_in_copilot(data.get("allow_plaintext") is True)}
             hub.save_key(str(data.get("service")), str(data.get("key") or ""),

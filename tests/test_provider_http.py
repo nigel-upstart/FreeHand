@@ -103,6 +103,19 @@ def test_post_user_agent_does_not_hide_unrelated_forbidden_errors(tmp_path):
     assert srv.headers[0]["user-agent"] == f"freehand/{__version__}"
 
 
+def test_post_does_not_follow_redirects_for_account_credentials(tmp_path):
+    target = _Server(lambda handler, *_: send_json(handler, 200, {"unexpected": True}))
+    origin = _Server(lambda handler, *_: send_json(handler, 302, {}, {"Location": target.url}))
+    try:
+        with pytest.raises(providers.HTTPStatusError) as error:
+            providers._post(runtime.Agent(tmp_path / "session"), origin.url, {"Authorization": "Bearer test"},
+                            {}, None, allow_redirects=False)
+        assert error.value.status == 302 and not target.requests
+    finally:
+        origin.close()
+        target.close()
+
+
 @pytest.mark.parametrize("effort", ["none", "low"])
 def test_mistral_hosted_deepseek_passes_strict_schema_and_tool_round_trip(tmp_path, monkeypatch, effort):
     def strict_reply(body):

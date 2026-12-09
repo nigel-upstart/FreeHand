@@ -48,6 +48,19 @@ except ImportError:                    # run as a script (container mode)
 
 COPILOT = "copilot"
 RESPONSES, ANTHROPIC, CHAT = "openai-responses", "anthropic", "openai-chat"
+CODEX_BASE = "https://chatgpt.com/backend-api/codex"
+CONSOLE_BASE = "https://api.anthropic.com"
+ACCOUNT_ROUTES = {"codex": (RESPONSES, CODEX_BASE), "anthropic-console": (ANTHROPIC, CONSOLE_BASE)}
+
+
+def account_route_problem(cfg: dict[str, Any]) -> str | None:
+    route = ACCOUNT_ROUTES.get(str(cfg.get("auth")))
+    if route:
+        provider, base = route
+        if ((cfg.get("provider") or RESPONSES) != provider or cfg.get("gateway")
+                or str(cfg.get("api_base") or "").rstrip("/") != base):
+            return f"{cfg['auth']} authentication requires {provider} at {base} (no gateway)."
+    return None
 
 
 class StreamFailure(Exception):
@@ -94,7 +107,8 @@ def iter_sse(lines: Any) -> Iterator[tuple[str | None, str]]:
         yield event, "\n".join(data)
 
 
-def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None) -> dict[str, Any]:
+def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | None = None, *,
+                codex: bool = False) -> dict[str, Any]:
     """Assemble a streamed Responses API call into the response object a non-streamed call returns.
     Output items come from `response.output_item.done` (complete items, including encrypted reasoning); the final
     `response.completed` (or `response.incomplete`) supplies status and usage. Anything else is a failure."""
@@ -107,6 +121,11 @@ def read_stream(lines: Any, listener: Callable[[str, dict[str, Any]], Any] | Non
         except json.JSONDecodeError:
             continue
         kind = d.get("type") or event or ""
+        if codex and kind == "response.done":
+            final = d.get("response")
+            if isinstance(final, dict):
+                final.setdefault("status", "completed")
+                kind = "response." + str(final["status"])
         if listener:
             listener(kind, d)
         if kind == "response.output_item.done" and isinstance(d.get("item"), dict):
@@ -325,7 +344,8 @@ class Responses:
 
     def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
         cfg = agent.cfg
-        body = self.body(agent, kind == "chatgpt")
+        codex = kind == "codex"
+        body = self.body(agent, kind in ("chatgpt", "codex"))
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
@@ -335,7 +355,15 @@ class Responses:
             headers["session_id"] = str(uuid.UUID(agent.meta["session_id"]))
         url = str(cfg["api_base"]).rstrip("/") + "/responses"
         agent.sending(body, "input")
-        if self.steerable(agent):
+        if codex:
+            if url != CODEX_BASE + "/responses" or not token:
+                raise _auth.NeedLogin("Codex credentials can only be sent to the official Codex endpoint.")
+            headers.update({"chatgpt-account-id": _auth.codex_account_id(token), "originator": "freehand",
+                            "OpenAI-Beta": "responses=experimental", "Accept": "text/event-stream"})
+            if "session_id" in headers:
+                headers["session-id"] = headers.pop("session_id")
+                headers["x-client-request-id"] = headers["session-id"]
+        elif self.steerable(agent):
             ws = _wsclient()
             try:
                 return self.send_ws(agent, url, headers, body)
@@ -349,7 +377,9 @@ class Responses:
                 agent.fallback_http(f"WebSocket connection failed ({exc}).")
         agent._last_transport = "http"
         agent._response_started = False
-        out = _post(agent, url, headers, body, lambda resp: read_stream(resp, agent._on_stream))
+        reader = lambda resp: read_stream(resp, agent._on_stream, codex=codex)  # noqa: E731
+        out = (_post(agent, url, headers, body, reader, allow_redirects=False) if codex
+               else _post(agent, url, headers, body, reader))
         # read_stream returns only a completed or incomplete response; a service that ignored "stream" (or a JSON
         # route) answers with one object, which must be one too.
         return check_json_reply(out, lambda d: d.get("status") in ("completed", "incomplete")
@@ -540,7 +570,7 @@ class _SocketTracker:
             setter(None)
 
 
-def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
+def _abortable_opener(tracker: _SocketTracker, allow_redirects: bool = True) -> urllib.request.OpenerDirector:
     def wrap_create(orig: Any) -> Any:
         def create(*args: Any, **kwargs: Any) -> Any:
             return tracker.track(orig(*args, **kwargs))
@@ -567,7 +597,12 @@ def _abortable_opener(tracker: _SocketTracker) -> urllib.request.OpenerDirector:
             # check_hostname argument (the context carries it), and passing either fails every HTTPS call there.
             return self.do_open(_HTTPSConn, req, context=self._context)
 
-    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler())
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    handlers = [] if allow_redirects else [_NoRedirect()]
+    return urllib.request.build_opener(_HTTPHandler(), _HTTPSHandler(), *handlers)
 
 
 class _TrackedNetStream:
@@ -610,14 +645,15 @@ def _hook_httpx_sockets(client: Any, tracker: _SocketTracker) -> None:
         backend.connect_tcp = connect_tcp
 
 
-def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any) -> dict[str, Any]:
+def _post(agent: Any, url: str, headers: dict[str, str], body: dict[str, Any], read_stream: Any, *,
+          allow_redirects: bool = True) -> dict[str, Any]:
     """POST a JSON body; read a stream when one was asked for (the ChatGPT route sends no Content-Type), else JSON."""
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers)
     if not req.has_header("User-agent"):
         req.add_header("User-Agent", agent.user_agent)
     try:
         with _SocketTracker(agent) as tracker:
-            with _abortable_opener(tracker).open(req, timeout=response_timeout(agent)) as resp:
+            with _abortable_opener(tracker, allow_redirects).open(req, timeout=response_timeout(agent)) as resp:
                 agent._response_started = True
                 agent._resp = resp
                 try:
@@ -1126,8 +1162,8 @@ NO_ADAPTIVE_THINKING = ("claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-
 VERTEX = re.compile(r"(?P<root>https?://[^/]+/v1)/projects/(?P<project>[^/]+)/locations/(?P<location>[^/]+)/?")
 
 
-def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout: float = 300,
-                     google: bool = False) -> Any:
+def anthropic_client(api_key: str | None, base_url: str, max_retries: int = 0, timeout: float = 300,
+                     google: bool = False, console: bool = False) -> Any:
     """An SDK client. Loopback addresses (a local gateway, a test double) never go through a proxy: the SDK mounts the
     system proxy for every host, and unlike urllib it ignores the macOS proxy exception list, so 127.0.0.1 would be
     sent to the proxy. A mount of None is httpx's own "no proxy" rule (the same one NO_PROXY produces).
@@ -1147,6 +1183,11 @@ def anthropic_client(api_key: str, base_url: str, max_retries: int = 0, timeout:
     if vertex:
         return anthropic.AnthropicVertex(access_token=api_key, project_id=vertex["project"],
                                          region=vertex["location"], **{**kwargs, "base_url": vertex["root"]})
+    if console:
+        if base_url.rstrip("/") != CONSOLE_BASE:
+            raise _auth.NeedLogin("Claude Console authentication requires the official Anthropic API endpoint.")
+        return anthropic.Anthropic(profile=_auth.CONSOLE_PROFILE,
+                                   http_client=anthropic.DefaultHttpxClient(follow_redirects=False), **kwargs)
     return anthropic.Anthropic(api_key=api_key, **kwargs)
 
 
@@ -1155,7 +1196,7 @@ class Anthropic:
     (assistant turns are kept exactly as returned, thinking blocks and signatures included)."""
 
     name = ANTHROPIC
-    api_base = "https://api.anthropic.com"
+    api_base = CONSOLE_BASE
     api_key_env = "ANTHROPIC_API_KEY"
     image_part = "an image block"
 
@@ -1437,11 +1478,16 @@ class Anthropic:
         except ImportError:
             raise HTTPStatusError(400, json.dumps({"error": {"message": "the Anthropic provider needs the anthropic "
                                                              "package: pip install anthropic"}})) from None
-        if not token:
+        console = kind == "anthropic-console"
+        if not token and not console:
             raise HTTPStatusError(401, json.dumps({"error": {"type": "authentication_error", "message":
                                                              f"set {agent.cfg.get('api_key_env') or self.api_key_env}"}}))
-        client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
-                                  timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google")
+        try:
+            client = anthropic_client(token, str(agent.cfg.get("api_base") or self.api_base),
+                                      timeout=response_timeout(agent), google=agent.cfg.get("auth") == "google",
+                                      console=console)
+        except anthropic.CredentialsError:
+            raise _auth.NeedLogin(_auth.CONSOLE_LOGIN) from None
         params = self.params(agent)
         points = self.cache_points(agent.request_ends, params["messages"])
         agent.sending(params, "messages", points)  # the SDK's own serialization may differ from json.dumps(params)
@@ -1459,6 +1505,8 @@ class Anthropic:
                         msg = stream.get_final_message()
                     finally:
                         agent._resp = None
+        except anthropic.CredentialsError:
+            raise _auth.NeedLogin(_auth.CONSOLE_LOGIN) from None
         except anthropic.APIStatusError as exc:
             body = json.dumps(exc.body) if isinstance(exc.body, (dict, list)) else str(exc.body or exc.message)
             raise HTTPStatusError(exc.status_code, body, _retry_after(getattr(exc.response, "headers", None))) from None
