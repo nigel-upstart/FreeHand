@@ -387,6 +387,35 @@ def cmd_logout(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_use(args: argparse.Namespace) -> int:
+    """List the saved connections, or make one the connection of new sessions with the sign-in it already has."""
+    from freehand import connections, session
+    from freehand.workbench import WorkbenchError
+    try:
+        with session._settings_lock():
+            data = connections.materialize(session.read_settings())
+            if args.name:
+                cid = connections.find(data, args.name)
+                connections.activate(data, cid)
+                session.write_settings(data)
+    except WorkbenchError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    if args.name:
+        print(f"New sessions use {data['connections'][cid]['name']}.")
+        if not connections.credential(data["connections"][cid]["config"]).get("ready"):
+            print("It has no usable sign-in or key yet: `freehand login` for it, or `freehand status`.",
+                  file=sys.stderr)
+        return 0
+    for cid, p in data["connections"].items():
+        mark = "*" if cid == data["active_connection"] else " "
+        cfg = p["config"]
+        print(f"{mark} {p['name']}  [{cid}]  {cfg.get('provider') or providers.RESPONSES}"
+              + (f" · {cfg['model']}" if cfg.get("model") else ""))
+    print("`freehand use NAME` makes one the default; `freehand --connection NAME` uses one for this session.")
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """Every credential Freehand could use, without showing any of them."""
     import os
@@ -711,7 +740,7 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     return rc
 
 
-VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env"}
+VALUE_OPTIONS = {"-p", "--print", "--model", "--effort", "--provider", "--api-base", "--api-key-env", "--connection"}
 
 
 def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str | None]:
@@ -1307,6 +1336,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
+    parser.add_argument("--connection", metavar="NAME",
+                        help="use a saved connection and its sign-in for this session, e.g. codex, anthropic, "
+                             "copilot (`freehand use` lists them)")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Sign in to a model provider or save an API key")
     p.add_argument("service", nargs="?", default="chatgpt",
@@ -1332,6 +1364,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
+    p = sub.add_parser("use", help="list the saved connections, or make one the default without signing in again")
+    p.add_argument("name", nargs="?", help="the connection's name, ID or service (codex, anthropic, copilot, ...)")
+    p.set_defaults(func=cmd_use)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
     p.add_argument("--provider", choices=list(providers.PROVIDERS),
                    help="default: the provider of new sessions")
@@ -1428,6 +1463,24 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
+    if args.connection:
+        if args.command not in (None, "models", "check"):
+            print("--connection is for a session, `models` or `check`; `freehand use NAME` changes the default.",
+                  file=sys.stderr)
+            return 2
+        if args.provider or args.api_base or args.api_key_env:
+            print("--connection already picks the provider; leave out --provider, --api-base and --api-key-env.",
+                  file=sys.stderr)
+            return 2
+        if args.cont or args.resume is not None:
+            print("--connection is for new sessions; a resumed session keeps its own.", file=sys.stderr)
+            return 2
+        from freehand.workbench import WorkbenchError
+        try:
+            session.use_connection(args.connection)
+        except WorkbenchError as exc:
+            print(exc, file=sys.stderr)
+            return 2
     if args.command:
         return int(args.func(args))
     cwd = Path.cwd()

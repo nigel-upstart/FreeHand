@@ -76,6 +76,39 @@ def activate(data: dict, cid: str) -> None:
     data["active_connection"] = cid
 
 
+def _words(text: str) -> str:
+    return " ".join(re.split(r"[\s_-]+", text.strip().lower()))
+
+
+def find(data: dict, query: str) -> str:
+    """The saved connection *query* names: its ID, its name, a service's login name (`codex`, `copilot`, ...),
+    a unique part of a name (`openai-codex` finds "OpenAI Codex") or a provider only one connection uses."""
+    items = data["connections"]
+    if query in items:
+        return query
+    q = _words(query)
+    spec = session.SERVICES.get(query.strip().lower())
+    labels = {q, _words(spec["label"])} if spec else {q}
+    if q == "copilot":
+        labels.add(_words(label({"provider": providers.COPILOT})))
+    for pick in ([cid for cid, p in items.items() if _words(p["name"]) in labels],
+                 [cid for cid, p in items.items() if q in _words(p["name"])],
+                 [cid for cid, p in items.items() if p["config"].get("provider") == query.strip().lower()]):
+        if len(pick) == 1:
+            return pick[0]
+        require(not pick, f"`{query}` matches more than one saved connection: "
+                f"{', '.join(items[cid]['name'] for cid in pick)}. Use its ID (`freehand use` lists them).")
+    raise WorkbenchError(f"No saved connection matches `{query}`. Saved: "
+                         f"{', '.join(p['name'] for p in items.values())}.", 404)
+
+
+def chosen(settings: dict, query: str) -> dict:
+    """*settings* as they would be with *query*'s connection active, for one process; nothing is written."""
+    data = materialize(settings)
+    activate(data, find(data, query))
+    return data
+
+
 def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[str]]:
     data = materialize(settings)
     config = {"provider": name, **{k: v for k, v in extra.items() if v is not None}}

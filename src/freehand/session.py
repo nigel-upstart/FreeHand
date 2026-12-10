@@ -188,13 +188,35 @@ def read_settings() -> dict[str, Any]:
     return data
 
 
+# `freehand --connection NAME`: a saved connection this process uses in place of the active one, without writing it
+_process_connection: str | None = None
+
+
+def use_connection(query: str | None) -> None:
+    """Have this process's new sessions use the saved connection *query* names (None: the active one again).
+    Raises WorkbenchError when nothing or more than one connection matches."""
+    global _process_connection
+    if query is not None:
+        from freehand import connections
+        connections.chosen(read_settings(), query)
+    _process_connection = query
+
+
 def load_settings() -> dict[str, Any]:
     """The settings, or {} when the file cannot be used: the command line refuses to start with such a file
     (cli.main), so this only happens when it breaks while a session is open."""
     try:
-        return read_settings()
+        data = read_settings()
     except SettingsError:
         return {}
+    if _process_connection is not None:
+        from freehand import connections
+        from freehand.workbench import WorkbenchError
+        try:
+            return connections.chosen(data, _process_connection)
+        except WorkbenchError:      # the connection was deleted meanwhile: the active one, as without the flag
+            return data
+    return data
 
 
 def gateway() -> dict[str, Any] | None:
