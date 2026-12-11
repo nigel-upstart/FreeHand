@@ -30,8 +30,10 @@ from typing import Any, Callable, Iterator
 
 try:
     import fcntl
-except ImportError:  # Windows: refreshes are not serialized across processes
+except ImportError:  # Windows still needs to serialize refreshes within a process.
     fcntl = None  # type: ignore[assignment]
+
+_thread_lock = threading.Lock()
 
 try:
     from .. import __version__ as _version
@@ -234,16 +236,18 @@ class Store:
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
-        """Serialize refreshes across processes: refresh tokens rotate, and a race invalidates one of them."""
+        """Serialize rotating token updates across threads and, where flock is available, across processes."""
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if fcntl is None:
+            with _thread_lock:
+                yield
+            return
         with open(self.root / "auth.lock", "a") as f:
-            if fcntl:
-                fcntl.flock(f, fcntl.LOCK_EX)
+            fcntl.flock(f, fcntl.LOCK_EX)
             try:
                 yield
             finally:
-                if fcntl:
-                    fcntl.flock(f, fcntl.LOCK_UN)
+                fcntl.flock(f, fcntl.LOCK_UN)
 
     def access_token(self, force_refresh: bool = False, timeout: float = 60) -> str:
         """A valid access token for the active account, refreshing it when it is near expiry (or when forced)."""

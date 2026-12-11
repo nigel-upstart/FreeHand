@@ -301,6 +301,16 @@ def test_copilot_transcripts_convert_to_other_providers():
         assert providers.convert(converted, target, providers.COPILOT) == items
 
 
+def test_responses_history_can_be_imported_by_copilot_and_converted_back():
+    items = [providers.Responses().user([{"type": "input_text", "text": "hello"}]),
+             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "reply"}]}]
+    converted = providers.convert(items, providers.RESPONSES, providers.COPILOT)
+    events = copilot_bridge.history(converted)
+    assert [(event["type"], event["data"]["content"]) for event in events] == [
+        ("user.message", "hello"), ("assistant.message", "reply")]
+    assert providers.convert(converted, providers.COPILOT, providers.RESPONSES) == items
+
+
 def fake_process(monkeypatch, script):
     real = subprocess.Popen
     seen = []

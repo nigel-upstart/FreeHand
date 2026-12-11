@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import stat
+import threading
 import urllib.parse
 import urllib.request
 
@@ -125,6 +127,30 @@ def test_refresh_rotates_tokens_without_sending_scope(fake_auth, isolated_home):
                     "resource": "https://api.openai.com/v1"}
     assert store.active()["refresh_token"] == "refresh-1"
     assert store.access_token() == "access-1" and len(fake_auth.forms) == 1      # still valid: no second refresh
+
+
+def test_parallel_refreshes_without_flock_use_the_same_fresh_token(fake_auth, isolated_home, monkeypatch):
+    signed_in_store(isolated_home, expires_in=10)
+    monkeypatch.setattr(auth, "fcntl", None)
+    both_expired = threading.Barrier(2)
+    active = auth.Store.active
+    post = auth.post_form
+
+    def read_active(store):
+        result = active(store)
+        both_expired.wait(timeout=5)
+        return result
+
+    def refresh(*args, **kwargs):
+        # The fallback lock must be held across the network call, not just while saving.
+        assert auth._thread_lock.locked()
+        return post(*args, **kwargs)
+
+    monkeypatch.setattr(auth.Store, "active", read_active)
+    monkeypatch.setattr(auth, "post_form", refresh)
+    with ThreadPoolExecutor(2) as pool:
+        tokens = list(pool.map(lambda _: auth.Store().access_token(), range(2)))
+    assert tokens == ["access-1", "access-1"] and len(fake_auth.forms) == 1
 
 
 def test_terminal_refresh_error_clears_tokens_but_keeps_the_registration(fake_auth, isolated_home):

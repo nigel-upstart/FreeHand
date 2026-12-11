@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import io
 import json
+import threading
+import time
 
 import pytest
 from rich.console import Console
@@ -106,6 +108,30 @@ def test_picker_keeps_same_api_profiles_separate_and_handles_an_unavailable_cata
     assert "GitHub Copilot: Not signed in to Copilot" in out.getvalue()
     assert app.agent.cfg["connection_id"] == "b" and (d / "config.json").read_bytes() == stored
     assert session.settings_path().read_bytes() == before
+
+
+def test_background_discovery_does_not_cache_under_the_new_connection(monkeypatch):
+    cfg = {"connection_id": "a", "provider": "openai-responses"}
+    key_a = ui.models_key(cfg)
+    ui._models_seen[key_a] = (time.time() - ui.MODELS_FRESH_S - 1, ["stale-a"])
+    started, finish = threading.Event(), threading.Event()
+    monkeypatch.setattr(ui, "WARM", True)
+
+    def fetch(config):
+        started.set()
+        assert finish.wait(5)
+        return [f"new-{config['connection_id']}"]
+
+    monkeypatch.setattr(ui, "_fetch_models", fetch)
+    try:
+        assert ui.models_now(cfg) == ["stale-a"]
+        assert started.wait(5)
+        cfg.update(connection_id="b", provider="anthropic")
+    finally:
+        finish.set()
+    wait_until(lambda: key_a not in ui._models_warming, what="the background refresh")
+    assert ui._models_seen[key_a][1] == ["new-a"]
+    assert ui.models_key(cfg) not in ui._models_seen
 
 
 def test_terminal_switches_api_and_sends_only_the_new_connections_key(tmp_path, monkeypatch):

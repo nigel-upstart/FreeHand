@@ -3197,6 +3197,7 @@ def offered_models(cfg: dict[str, Any]) -> list[str]:
 
 def warm_models(cfg: dict[str, Any]) -> None:
     """Fetch the list in the background unless it is fresh or on its way, so a picker opens without waiting."""
+    cfg = dict(cfg)  # the terminal can switch connections while this worker is still fetching
     key = models_key(cfg)
     with _models_lock:
         hit = _models_seen.get(key)
