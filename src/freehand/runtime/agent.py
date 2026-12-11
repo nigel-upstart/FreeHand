@@ -922,7 +922,7 @@ class Agent:
         if self.cfg.get("progress_updates") is True:
             self.prompt += _progress.PROMPT
 
-    def switch_api(self, model: str, provider: str, **settings: Any) -> None:
+    def switch_api(self, model: str, provider: str, *, reset_reasoning: bool = False, **settings: Any) -> None:
         """Interactive, between turns: move the session to another API (a /model pick of a model that another API
         serves, e.g. Claude after GPT through one gateway). transcript.json is converted to that API's format, earlier
         reasoning is left out (it only verifies for the model that wrote it), and the model is told."""
@@ -933,6 +933,8 @@ class Agent:
             raise ValueError(f"a session cannot move from {old} to {provider}; start a new one with /new")
         before, previous = len(self.items), self.cfg.get("model")
         self.items = items
+        if reset_reasoning and old == provider:
+            self.provider.strip_reasoning(self.items)
         self.cfg.update(model=model, provider=provider, **settings)
         if hasattr(self.provider, "close"):
             self.provider.close()
@@ -940,13 +942,17 @@ class Agent:
         self.load_prompt()                               # the image note names the new format
         self.request_ends = []
         self.edited_pending = False
-        if before:
+        self.context_est = None
+        if before and old != provider:
             self.notes.append(f"[harness] the person switched the model from {previous} to {model}. "
                               f"{self.h / 'transcript.json'} was converted to the "
                               f"{_providers.FORMAT_NAMES.get(provider, provider)} API format; earlier reasoning could "
                               f"not be carried over.")
             self.journal("api_switch", model=model, before=old, after=provider, items_before=before,
                          items_after=len(items))
+        if reset_reasoning:
+            self.meta.pop("auth", None)
+        if before or reset_reasoning:
             self.save_transcript()
             self.save_meta()
 

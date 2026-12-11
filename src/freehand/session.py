@@ -188,18 +188,24 @@ def read_settings() -> dict[str, Any]:
     return data
 
 
-# `freehand --connection NAME`: a saved connection this process uses in place of the active one, without writing it
-_process_connection: str | None = None
+# `freehand --connection NAME[,NAME...]`: start on the first connection, without changing the default.
+_process_connection: tuple[str, ...] | None = None
 
 
-def use_connection(query: str | None) -> None:
-    """Have this process's new sessions use the saved connection *query* names (None: the active one again).
-    Raises WorkbenchError when nothing or more than one connection matches."""
+def use_connection(query: str | None, *, multiple: bool = True) -> None:
+    """Resolve all names before setting the process's ordered selection (None uses the global default again)."""
     global _process_connection
+    ids: tuple[str, ...] = ()
     if query is not None:
         from freehand import connections
-        connections.chosen(read_settings(), query)
-    _process_connection = query
+        from freehand.workbench import require
+        data = connections.materialize(read_settings())
+        names = [query] if query in data["connections"] or any(
+            p["name"] == query for p in data["connections"].values()) else query.split(",")
+        require(all(name.strip() for name in names), "--connection needs a name between commas.")
+        ids = tuple(dict.fromkeys(connections.find(data, name.strip()) for name in names))
+        require(multiple or len(ids) == 1, "Multiple connections are only supported in interactive sessions.")
+    _process_connection = ids or None
 
 
 def load_settings() -> dict[str, Any]:
@@ -213,7 +219,9 @@ def load_settings() -> dict[str, Any]:
         from freehand import connections
         from freehand.workbench import WorkbenchError
         try:
-            return connections.chosen(data, _process_connection)
+            selected = connections.materialize(data)
+            connections.activate(selected, _process_connection[0])
+            return selected
         except WorkbenchError:      # the connection was deleted meanwhile: the active one, as without the flag
             return data
     return data
@@ -331,6 +339,8 @@ def save_setting(key: str, value: Any) -> None:
 
 def save_session_setting(config: dict[str, Any], key: str, value: Any) -> None:
     """A model selected in an older connection must not overwrite a different new-session default."""
+    if config.get("enabled_connections"):
+        return
     with _settings_lock():
         data = read_settings()
         if data.get("active_connection") and config.get("connection_id") != data["active_connection"]:
@@ -571,9 +581,11 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     return modelmetadata.clean(metadata)
 
 
-def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
+def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None,
+               settings: dict[str, Any] | None = None) -> dict[str, Any]:
     """The config.json a session started in *cwd* now would get: the settings, the gateway's route, the overrides."""
-    settings = load_settings()
+    scope = _process_connection if settings is None and interactive else None
+    settings = load_settings() if settings is None else settings
     gw = settings.get("gateway")
     gw = gw if isinstance(gw, dict) and gw.get("api_base") else None
     if (overrides or {}).get("provider"):
@@ -600,6 +612,8 @@ def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None
         config.setdefault("progress_updates", True)
     config["gateway"] = gw
     config["connection_id"] = settings.get("active_connection") or "current"
+    if scope and len(scope) > 1:
+        config["enabled_connections"] = list(scope)
     config["model_defaults"] = {k: (overrides or {}).get(k, config.get(k)) for k in
                                 ("reasoning_effort", "context_window", "max_output_tokens",
                                  "request_extra", "service_tier")}

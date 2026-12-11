@@ -7,6 +7,7 @@ under `⎿`, edits as coloured diffs, and the model's context edits. Interactive
 """
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import difflib
 import hashlib
@@ -45,6 +46,7 @@ from freehand.runtime import auth, providers
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
+from freehand.workbench import WorkbenchError
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")      # offered for a model whose levels are not known
 # the commands as /help groups them; the `/` menu lists them in this order
@@ -1597,12 +1599,16 @@ class Interactive:
                              + (f" · {share:.0%} context" if share else "") + (f" · {tail}" if tail else ""))
 
     def refresh_models_later(self) -> None:
+        agent = self.agent
+        cfg = dict(agent.cfg)
+        base = providers.get(providers.RESPONSES).api_base
+
         def work() -> None:
             try:
-                if session.models_stale() and auth.Store().has_login():
-                    session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
-                    window = session.context_window(str(self.agent.cfg["model"]))
-                    if window and window != self.agent.cfg.get("context_window"):
+                if str(cfg.get("api_base")).rstrip("/") == base and plan_signs(cfg) and session.models_stale():
+                    session.refresh_models(auth.Store().access_token(), base)
+                    window = session.context_window(str(cfg["model"]))
+                    if self.agent is agent and agent.cfg == cfg and window and window != cfg.get("context_window"):
                         self.set_session_config("context_window", window)
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
@@ -1614,9 +1620,10 @@ class Interactive:
             sys.stdout.write("\x1b[?1049h")    # the alternate screen, left once at the end
             sys.stdout.flush()
         self.banner()
-        self.refresh_models_later()
-        if connections.saved_models(self.agent.cfg) is None:
-            warm_models(self.agent.cfg)              # /model and Alt-P then open at once
+        if not self.agent.cfg.get("enabled_connections"):
+            self.refresh_models_later()
+            if connections.saved_models(self.agent.cfg) is None:
+                warm_models(self.agent.cfg)          # /model and Alt-P then open at once
         self.prompt = self.make_prompt()
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
@@ -2350,6 +2357,9 @@ class Interactive:
         elif cmd == "/help":
             self.help()
         elif cmd == "/model":
+            if self.agent.cfg.get("enabled_connections"):
+                self.select_connection_model(arg)
+                return None
             if not arg:
                 models = self.models()
                 current = str(self.agent.cfg["model"])
@@ -2983,6 +2993,102 @@ class Interactive:
                          "dim")
             return
 
+    def select_connection_model(self, arg: str) -> None:
+        cfg = self.agent.cfg
+        current = (cfg.get("connection_id"), cfg.get("model"))
+        try:
+            data = connections.materialize(session.read_settings())
+        except (session.SettingsError, WorkbenchError) as exc:
+            self.say(str(exc), "err")
+            return
+        profiles = data["connections"]
+        ids = [cid for cid in cfg["enabled_connections"] if cid in profiles]
+        if not ids:
+            self.say("None of this session's enabled connections are still saved.", "err")
+            return
+        # A slash inside a model ID (common at gateways) is left alone unless it follows an enabled connection ID.
+        prefix, _, model = arg.partition("/")
+        if prefix in ids and model:
+            selected = (prefix, model)
+        else:
+            choices = self.connection_model_choices(data, ids)
+            if choices is None:
+                return
+            if arg:
+                matches = [(cid, name) for cid, name in choices if name == arg]
+                if len(matches) != 1:
+                    detail = ("Choose " + " or ".join(f"{cid}/{name}" for cid, name in matches) if matches else
+                              "Open /model to see the list, or use /model CONNECTION_ID/MODEL.")
+                    self.say(f"{arg}: {'multiple connections offer this model' if matches else 'model not listed'}. "
+                             f"{detail}", "warn")
+                    return
+                selected = matches[0]
+            else:
+                if not choices:
+                    self.say("No models listed. Use /model CONNECTION_ID/MODEL to enter one directly.", "dim")
+                    return
+                rows = [(name, f"{profiles[cid]['name']} [{cid}]" + (" · current" if (cid, name) == current else ""))
+                        for cid, name in choices]
+                pick = self.select("Model", rows, initial=choices.index(current) if current in choices else 0,
+                                   subtitle="Enabled connections · changes this session only")
+                if pick is None:
+                    return
+                selected = choices[pick]
+        cid, model = selected
+        if selected != current:
+            if cid == current[0]:
+                route = session.gateway_route(model, cfg["gateway"]) if cfg.get("gateway") else {}
+                target = {**cfg, **route, "model": model}
+                target.update(session.model_changes(target, model))
+            else:
+                target = session.new_config(self.cwd, interactive=True, overrides={"model": model},
+                                            settings=connections.chosen(data, cid))
+            problem = session.credentials_problem(target)
+            if problem:
+                self.say(f"{profiles[cid]['name']}: {problem}", "err")
+                return
+            keys = (*session.CONNECTION_SETTINGS, "connection_id", "model_defaults", "accounts")
+            changes = {key: target.get(key) for key in keys}
+            path = self.dir / "config.json"
+            stored = json.loads(path.read_text(encoding="utf-8"))
+            try:
+                self.agent.switch_api(reset_reasoning=True, **changes)
+            except ValueError as exc:
+                self.say(str(exc), "err")
+                return
+            session._atomic_write_json(path, {**stored, **changes})
+            self.renderer.server = urlparse_host(target.get("api_base"))
+            self.context_estimate = None
+        self.say(f"Model: {model} ({profiles[cid]['name']})")
+
+    def connection_model_choices(self, data: dict, ids: list[str]) -> list[tuple[str, str]] | None:
+        cfg = self.agent.cfg
+
+        def catalog(cid: str) -> tuple[list[str], str]:
+            try:
+                target = cfg if cid == cfg.get("connection_id") else session.new_config(
+                    self.cwd, interactive=True, settings=connections.chosen(data, cid))
+                return offered_models(target), ""
+            except Exception as exc:  # noqa: BLE001  (one unavailable service must not hide the rest)
+                return [], connections.discovery_error(exc)[1]
+
+        def discover() -> list[tuple[list[str], str]]:
+            with ThreadPoolExecutor(max_workers=min(len(ids), 8)) as pool:
+                return list(pool.map(catalog, ids))
+
+        done, catalogs = self.wait("Listing models from enabled connections", discover)
+        if not done:
+            return None
+        choices = []
+        for cid, (models, error) in zip(ids, catalogs):
+            if error:
+                self.say(f"{data['connections'][cid]['name']}: {error}", "warn")
+            current = cfg.get("model")
+            if cid == cfg.get("connection_id") and current and current not in models:
+                models = [current, *models]
+            choices.extend((cid, name) for name in dict.fromkeys(models))
+        return choices
+
     def models(self) -> list[str]:
         """The models to pick from. A saved list is served as it is (Settings edits show at once, before the
         per-process cache); otherwise a gateway's list can take seconds: the screen says it is being fetched (and
@@ -3031,10 +3137,11 @@ _models_lock = threading.Lock()
 
 def models_key(cfg: dict[str, Any]) -> tuple[str, ...]:
     gw = cfg.get("gateway")
+    cid = str(cfg.get("connection_id") or "current")
     if gw:
-        return ("gateway", str(gw.get("api_base") or ""), str(gw.get("api_key_env") or ""),
+        return (cid, "gateway", str(gw.get("api_base") or ""), str(gw.get("api_key_env") or ""),
                 json.dumps(gw, sort_keys=True))
-    return (str(cfg.get("provider") or "openai-responses"), str(cfg.get("api_base") or ""),
+    return (cid, str(cfg.get("provider") or "openai-responses"), str(cfg.get("api_base") or ""),
             str(cfg.get("api_key_env") or ""), str(cfg.get("auth") or "auto"))
 
 

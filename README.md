@@ -213,7 +213,15 @@ not Claude.ai Enterprise subscription seats or Claude Code credentials.
 | Any OpenAI-compatible Chat Completions API | `freehand --provider openai-chat --api-base <url> --api-key-env <VAR>` |
 | A gateway such as LiteLLM, for GPT, Claude and Gemini behind one key | [docs/gateway.md](docs/gateway.md) |
 
-`/model` switches the model, and the provider with it, in a running session.
+Run `freehand use` to list saved connections. To use several of them in one terminal session:
+
+```sh
+freehand --connection codex,anthropic,github-copilot
+```
+
+The first connection supplies the starting model. `/model` lists the models from all enabled connections and
+switches to the selected connection's saved sign-in or key. If a model name appears more than once, use the picker
+or `/model CONNECTION_ID/MODEL` (IDs are shown by `freehand use`). Switching doesn't change your global default.
 
 ## Security
 

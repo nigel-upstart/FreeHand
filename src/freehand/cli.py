@@ -412,7 +412,7 @@ def cmd_use(args: argparse.Namespace) -> int:
         cfg = p["config"]
         print(f"{mark} {p['name']}  [{cid}]  {cfg.get('provider') or providers.RESPONSES}"
               + (f" · {cfg['model']}" if cfg.get("model") else ""))
-    print("`freehand use NAME` makes one the default; `freehand --connection NAME` uses one for this session.")
+    print("`freehand use NAME` sets the default; `freehand --connection NAME[,NAME...]` selects for this session.")
     return 0
 
 
@@ -1336,9 +1336,9 @@ def main(argv: list[str] | None = None) -> int:
                              "(--api-base)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
-    parser.add_argument("--connection", metavar="NAME",
-                        help="use a saved connection and its sign-in for this session, e.g. codex, anthropic, "
-                             "copilot (`freehand use` lists them)")
+    parser.add_argument("--connection", metavar="NAME[,NAME...]",
+                        help="use saved connections without signing in again; in the terminal, /model switches "
+                             "among them (`freehand use` lists connections)")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Sign in to a model provider or save an API key")
     p.add_argument("service", nargs="?", default="chatgpt",
@@ -1463,7 +1463,7 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
-    if args.connection:
+    if args.connection is not None:
         if args.command not in (None, "models", "check"):
             print("--connection is for a session, `models` or `check`; `freehand use NAME` changes the default.",
                   file=sys.stderr)
@@ -1477,7 +1477,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         from freehand.workbench import WorkbenchError
         try:
-            session.use_connection(args.connection)
+            session.use_connection(args.connection, multiple=args.command is None and args.task is None)
         except WorkbenchError as exc:
             print(exc, file=sys.stderr)
             return 2
